@@ -24,6 +24,9 @@ export class WorldServerClient {
     this.listeners = new Map();
     this.lastItems = new Map(); // Track items to detect spawn/remove
     this.info = new Map(); // Each player's name, lookIndex and stats, sent only when they change
+    this.ids = new Map(); // A player's number in snapshot rows -> their id
+    this.rows = { p: new Map(), i: new Map(), b: new Map(), c: new Map() }; // The world as last sent
+    this.ammo = 0;
     this.lastCoinCount = undefined;
     this.onProgress = null; // Progress callback
     this.onDetailedProgress = null; // Detailed progress callback
@@ -77,6 +80,7 @@ export class WorldServerClient {
       this.conn = DrawvidNet.connect({
         url: serverUrl,
         name: username,
+        v: 1,
         token: jwt,
         onWelcome: (welcome, again) => {
           welcomed = true;
@@ -115,6 +119,8 @@ export class WorldServerClient {
     this.sessionID = data.playerId;
     this.lastItems.clear();
     this.info.clear();
+    this.ids.clear();
+    for (const rows of Object.values(this.rows)) rows.clear();
     this.lastCoinCount = undefined;
     this.emit("welcome", data, again);
     if (again) {
@@ -243,7 +249,22 @@ export class WorldServerClient {
           break;
 
         case "gameSnapshot":
-          // OnlineLounge game state from OnlineLoungeGameLogic
+          // OnlineLounge game state from OnlineLoungeGameLogic: only rows that
+          // changed, and what's gone, so keep the rest from the last ones
+          for (const n of data.pg || []) {
+            this.rows.p.delete(n);
+            this.ids.delete(n);
+          }
+          for (const id of data.g || []) {
+            this.rows.i.delete(id);
+            this.rows.b.delete(id);
+            this.rows.c.delete(id);
+          }
+          for (const list of ["p", "i", "b", "c"]) {
+            for (const row of data[list] || []) this.rows[list].set(row[0], row);
+          }
+          if (data.a !== undefined) this.ammo = data.a;
+
           // Names, looks and stats come only when they change: keep the last of each
           const lookChanges = [];
           for (const broadcast of data.broadcasts || []) {
@@ -258,19 +279,29 @@ export class WorldServerClient {
                 lookChanges.push(fields);
               }
               this.info.set(fields.id, { ...known, ...fields });
+              if (fields.n !== undefined) this.ids.set(fields.n, fields.id);
             }
           }
-          const present = new Set((data.players || []).map((p) => p.id));
+          const players = [...this.rows.p.values()].map(
+            ([n, x, y, health, currentItem, currentArea, keys]) => ({
+              id: this.ids.get(n),
+              x,
+              y,
+              health,
+              currentItem,
+              currentArea,
+              keys,
+            }),
+          );
+          const present = new Set(players.map((p) => p.id));
           for (const id of this.info.keys()) {
             if (!present.has(id)) this.info.delete(id);
           }
           const infoOf = (p) => this.info.get(p.id) || {};
 
           // Find local player from the players array
-          const localPlayer = data.players?.find(
-            (p) => p.id === this.sessionID,
-          );
-          const remotePlayersOL = (data.players || []).filter(
+          const localPlayer = players.find((p) => p.id === this.sessionID);
+          const remotePlayersOL = players.filter(
             (p) => p.id !== this.sessionID,
           );
 
@@ -284,35 +315,28 @@ export class WorldServerClient {
               currentArea: p.currentArea || 1,
               item: p.currentItem || null,
               health: p.health,
-              bullets: p.bullets,
-              currentInputs: p.currentInputs || { 0: 0, 1: 0, 2: 0, 3: 0 },
+              // Keys held (w=1 a=2 s=4 d=8) by Player.js Key: w=0, a=1, s=2, d=3
+              currentInputs: {
+                0: p.keys & 1 ? 1 : 0,
+                1: p.keys & 2 ? 1 : 0,
+                2: p.keys & 4 ? 1 : 0,
+                3: p.keys & 8 ? 1 : 0,
+              },
             })),
-            bullets: (data.bullets || []).map((b) => {
-              // Convert velocity to direction (0=w/up, 1=a/left, 2=s/down, 3=d/right)
-              let direction = 2; // default to down
-
-              // Determine direction from velocity
-              const absVx = Math.abs(b.vx);
-              const absVy = Math.abs(b.vy);
-
-              if (absVy > absVx) {
-                direction = b.vy < 0 ? 0 : 2; // up or down
-              } else {
-                direction = b.vx < 0 ? 1 : 3; // left or right
-              }
-
-              return {
-                bulletId: b.id,
-                x: b.x,
-                y: b.y,
-                direction: direction,
-                playerId: b.playerId,
-              };
-            }),
-            coins: (data.looseCoins || []).map((c) => ({
-              itemId: c.id,
-              x: c.x,
-              y: c.y,
+            // Direction: 0=w/up, 1=a/left, 2=s/down, 3=d/right
+            bullets: [...this.rows.b.values()].map(
+              ([id, x, y, direction, n]) => ({
+                bulletId: id,
+                x,
+                y,
+                direction,
+                playerId: this.ids.get(n),
+              }),
+            ),
+            coins: [...this.rows.c.values()].map(([id, x, y]) => ({
+              itemId: id,
+              x,
+              y,
             })),
             you: localPlayer
               ? {
@@ -323,12 +347,11 @@ export class WorldServerClient {
                   lookIndex: infoOf(localPlayer).lookIndex || 0,
                   stats: infoOf(localPlayer).stats,
                   health: localPlayer.health,
-                  bullets: localPlayer.bullets,
+                  bullets: this.ammo,
                   currentItem: localPlayer.currentItem,
                 }
               : null,
             mobs: [],
-            tick: data.tick,
           };
 
           this.emit("state", convertedOL);
@@ -371,7 +394,9 @@ export class WorldServerClient {
           }
 
           // Process items - emit getItems for initial load, item events for changes
-          const currentItems = data.items || [];
+          const currentItems = [...this.rows.i.values()].map(
+            ([id, x, y, itemType]) => ({ id, x, y, itemType }),
+          );
           const currentItemIds = new Set(currentItems.map((i) => i.id));
 
           // Emit getItems with all current items on first snapshot or when reconnecting
@@ -417,7 +442,7 @@ export class WorldServerClient {
           // Emit individual updates for local player stats
           if (localPlayer) {
             this.emit("healthUpdate", localPlayer.health);
-            this.emit("bulletUpdate", localPlayer.bullets);
+            this.emit("bulletUpdate", this.ammo);
             // Only emit coinUpdate when coins actually increase (to trigger sparkle)
             const stats = infoOf(localPlayer).stats;
             if (stats) {
