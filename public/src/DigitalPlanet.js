@@ -227,6 +227,9 @@ export class DigitalPlanet extends Phaser.Scene {
     this.serverClient.off("serverStats");
     this.serverClient.off("leaderboard");
     this.serverClient.off("leaderboardUpdate");
+    this.serverClient.off("status");
+    this.serverClient.off("full");
+    this.serverClient.off("rejoined");
 
     // Handle new game-state message format from WorldServer
     this.serverClient.on("gameSnapshot", (state) => {
@@ -314,6 +317,19 @@ export class DigitalPlanet extends Phaser.Scene {
       this.events.emit("updateLeaderboard", leaderboard),
     );
 
+    this.serverClient.on("status", (status) =>
+      this.events.emit("connectionStatus", status === "online"),
+    );
+    this.serverClient.on("full", (kind, text) =>
+      this.events.emit("feedUpdate", text),
+    );
+    // Back after a lost connection, as a new player on the server
+    this.serverClient.on("rejoined", (sessionID) => {
+      this.sessionID = sessionID;
+      this.player.playerId = sessionID;
+      this.sendPlayerState();
+    });
+
     // Note: Input is now sent via handleUserInput() with proper throttling
     // Removed old setInterval that sent malformed keysPressed object
 
@@ -333,6 +349,10 @@ export class DigitalPlanet extends Phaser.Scene {
       }
       this.sessionID = sessionID;
       this.player.playerId = sessionID;
+      if (!this.sentPlayerState) {
+        this.sentPlayerState = true;
+        this.sendPlayerState();
+      }
       // Don't add local player to players map - only for remote players
       this.serverClient.off("disconnected");
       this.serverClient.on("disconnected", () => {
@@ -351,6 +371,19 @@ export class DigitalPlanet extends Phaser.Scene {
         );
       });
     });
+  }
+
+  // What a new player on the server doesn't know yet: look, held item, area
+  sendPlayerState() {
+    if (this.lookIndex) {
+      this.serverClient.send({ t: "action", lookIndex: this.lookIndex });
+    }
+    if (this.lastHeldItem) {
+      this.nowHoldingItem(this.lastHeldItem);
+    }
+    if (this.player.currentArea === AREAS.lounge) {
+      this.serverClient.send({ t: "enterLounge" });
+    }
   }
 
   nowHoldingItem(playerItem) {

@@ -189,6 +189,10 @@ export class MainMenu extends Phaser.Scene {
         this.statusText.setText(`${percentage}%`);
       };
 
+      // A full drawvidverse keeps trying; say so meanwhile
+      this.serverClient.off("full");
+      this.serverClient.on("full", (kind, text) => this.statusText.setText(text));
+
       // Connect to WorldServer with progress callbacks
       await this.serverClient.connect(OL.username, onProgress, onDetailedProgress);
 
@@ -200,7 +204,9 @@ export class MainMenu extends Phaser.Scene {
       this.clickStart();
     } catch (error) {
       console.error("Failed to connect:", error);
-      this.statusText.setText(`Connection failed: ${error.message}`);
+      this.statusText.setText(
+        error.full ? error.message : `Connection failed: ${error.message}`,
+      );
       this.progressBarBg.setVisible(false);
       this.progressBar.setVisible(false);
 

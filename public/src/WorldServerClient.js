@@ -1,7 +1,9 @@
 /**
  * WorldServer WebSocket Client for OnlineLounge
- * Handles connection, authentication, and message protocol
+ * The connection itself (auth, join, pings, reconnects) is DrawvidNet's;
+ * this turns the world's messages into the events the game listens for.
  */
+import DrawvidNet from "./drawvid-net.js";
 
 // Configuration
 const GAME_KEY = "onlinelounge";
@@ -14,15 +16,14 @@ const WORLDSERVER_BASE_URL =
 
 export class WorldServerClient {
   constructor() {
-    this.ws = null;
+    this.conn = null;
     this.connected = false;
     this.sessionID = null;
     this.jwt = null;
     this.username = null;
     this.listeners = new Map();
-    this.messageQueue = [];
-    this.isOffline = false;
     this.lastItems = new Map(); // Track items to detect spawn/remove
+    this.info = new Map(); // Each player's name, lookIndex and stats, sent only when they change
     this.lastCoinCount = undefined;
     this.onProgress = null; // Progress callback
     this.onDetailedProgress = null; // Detailed progress callback
@@ -54,51 +55,72 @@ export class WorldServerClient {
 
     this.username = username;
 
-    try {
-      // Get server assignment from matchmaker (passing progress callbacks)
-      const assignment = await this.getServerAssignment();
-      const { serverUrl, jwt } = assignment;
+    const { serverUrl, jwt } = await this.getServerAssignment();
+    this.jwt = jwt;
+    this.sessionID = jwt;
 
-      this.jwt = jwt;
-      this.sessionID = jwt;
+    // Resolves on the first welcome; until then a lost connection, a full
+    // lounge or the timeout gives up (a full drawvidverse keeps trying).
+    return new Promise((resolve, reject) => {
+      let welcomed = false;
+      const fail = (error) => {
+        if (welcomed) return;
+        clearTimeout(timeout);
+        this.conn.close();
+        reject(error);
+      };
+      const timeout = setTimeout(
+        () => fail(new Error("World server connection timeout")),
+        CONNECTION_TIMEOUT,
+      );
 
-      // Connect via WebSocket
-      this.ws = new WebSocket(`${serverUrl}?token=${jwt}`);
-
-      this.ws.onopen = () => this.handleOpen();
-      this.ws.onmessage = (event) => this.handleMessage(event);
-      this.ws.onerror = (error) => this.handleError(error);
-      this.ws.onclose = () => this.handleClose();
-
-      // Wait for connection to establish
-      return new Promise((resolve, reject) => {
-        this.once("connected", () => resolve(this.sessionID));
-        setTimeout(
-          () => reject(new Error("World server connection timeout")),
-          CONNECTION_TIMEOUT,
-        );
+      this.conn = DrawvidNet.connect({
+        url: serverUrl,
+        name: username,
+        token: jwt,
+        onWelcome: (welcome, again) => {
+          welcomed = true;
+          clearTimeout(timeout);
+          this.handleWelcome(welcome, again);
+          resolve(this.sessionID);
+        },
+        onMessage: (message) => this.handleMessage(message),
+        onStatus: (status) => {
+          this.connected = status === "online";
+          this.emit("status", status);
+          if (status === "offline") {
+            fail(new Error("Could not reach the world server"));
+            this.emit("disconnected");
+          }
+        },
+        onOutdated: () => location.reload(),
+        onFull: (kind) => {
+          const text =
+            kind === "game"
+              ? "The lounge is full right now"
+              : "The drawvidverse is full right now — trying again shortly";
+          this.emit("full", kind, text);
+          if (kind === "game") fail(Object.assign(new Error(text), { full: true }));
+          else clearTimeout(timeout);
+        },
       });
-    } catch (error) {
-      console.error("Failed to connect to WorldServer:", error);
-      this.isOffline = true;
-      this.connected = true;
-      return "offline-" + Math.random().toString(36).substr(2, 9);
-    }
+    });
   }
 
   /**
-   * Send join message with player data
+   * A welcome: the first, or again after a reconnect (as a new player, so
+   * what was kept of the old one's world starts over).
    */
-  joinGame(playerData) {
-    if (this.isOffline) return;
-
-    const message = {
-      t: "join",
-      name: this.username,
-      ...playerData,
-    };
-
-    this.send(message);
+  handleWelcome(data, again) {
+    this.sessionID = data.playerId;
+    this.lastItems.clear();
+    this.info.clear();
+    this.lastCoinCount = undefined;
+    this.emit("welcome", data, again);
+    if (again) {
+      this.emit("resetItems");
+      this.emit("rejoined", this.sessionID);
+    }
   }
 
   /**
@@ -106,8 +128,6 @@ export class WorldServerClient {
    * Format: {t: "in", seq, mx, mz, yaw, jump}
    */
   sendInput(direction = 0, mx = undefined, mz = 0, yaw = 0, jump = false) {
-    if (this.isOffline) return;
-
     // Use direction as mx if mx not explicitly provided
     if (mx === undefined) {
       mx = direction;
@@ -131,7 +151,6 @@ export class WorldServerClient {
    * @note Currently disabled - would require protocol extension
    */
   sendAction(action, payload = null) {
-    if (this.isOffline) return;
     // TODO: Implement when server protocol supports custom actions
   }
 
@@ -139,18 +158,7 @@ export class WorldServerClient {
    * Send message to server
    */
   send(message) {
-    if (!this.connected || !this.ws) {
-      this.messageQueue.push(message);
-      return;
-    }
-
-    try {
-      const jsonStr = JSON.stringify(message);
-      this.ws.send(jsonStr);
-    } catch (error) {
-      console.error("Failed to send message:", error);
-      this.messageQueue.push(message);
-    }
+    if (this.conn) this.conn.send(message);
   }
 
   /**
@@ -204,33 +212,10 @@ export class WorldServerClient {
   }
 
   /**
-   * Handle WebSocket open
-   */
-  handleOpen() {
-    this.connected = true;
-
-    // Send auth message immediately
-    const authMessage = {
-      t: "auth",
-      token: this.jwt,
-    };
-    this.send(authMessage);
-
-    this.emit("connected", this.sessionID);
-
-    // Flush message queue
-    while (this.messageQueue.length > 0) {
-      const message = this.messageQueue.shift();
-      this.send(message);
-    }
-  }
-
-  /**
    * Handle incoming message
    */
-  handleMessage(event) {
+  handleMessage(data) {
     try {
-      const data = JSON.parse(event.data);
       // Server uses 't' field for message type, not 'type'
       const messageType = data.t || data.type;
 
@@ -259,6 +244,28 @@ export class WorldServerClient {
 
         case "gameSnapshot":
           // OnlineLounge game state from OnlineLoungeGameLogic
+          // Names, looks and stats come only when they change: keep the last of each
+          const lookChanges = [];
+          for (const broadcast of data.broadcasts || []) {
+            if (broadcast.type !== "info") continue;
+            for (const fields of broadcast.data) {
+              const known = this.info.get(fields.id);
+              if (
+                known &&
+                fields.lookIndex !== undefined &&
+                fields.lookIndex !== known.lookIndex
+              ) {
+                lookChanges.push(fields);
+              }
+              this.info.set(fields.id, { ...known, ...fields });
+            }
+          }
+          const present = new Set((data.players || []).map((p) => p.id));
+          for (const id of this.info.keys()) {
+            if (!present.has(id)) this.info.delete(id);
+          }
+          const infoOf = (p) => this.info.get(p.id) || {};
+
           // Find local player from the players array
           const localPlayer = data.players?.find(
             (p) => p.id === this.sessionID,
@@ -270,10 +277,10 @@ export class WorldServerClient {
           const convertedOL = {
             players: remotePlayersOL.map((p) => ({
               playerId: p.id,
-              username: p.name,
+              username: infoOf(p).name,
               x: p.x,
               y: p.y,
-              lookIndex: p.lookIndex || 0,
+              lookIndex: infoOf(p).lookIndex || 0,
               currentArea: p.currentArea || 1,
               item: p.currentItem || null,
               health: p.health,
@@ -311,10 +318,10 @@ export class WorldServerClient {
               ? {
                   x: localPlayer.x,
                   y: localPlayer.y,
-                  name: localPlayer.name,
+                  name: infoOf(localPlayer).name,
                   id: localPlayer.id,
-                  lookIndex: localPlayer.lookIndex || 0,
-                  stats: localPlayer.stats,
+                  lookIndex: infoOf(localPlayer).lookIndex || 0,
+                  stats: infoOf(localPlayer).stats,
                   health: localPlayer.health,
                   bullets: localPlayer.bullets,
                   currentItem: localPlayer.currentItem,
@@ -326,6 +333,13 @@ export class WorldServerClient {
 
           this.emit("state", convertedOL);
           this.emit("gameSnapshot", convertedOL);
+
+          for (const fields of lookChanges) {
+            this.emit("playerAction", {
+              playerId: fields.id,
+              actions: { lookIndex: fields.lookIndex },
+            });
+          }
 
           // Process broadcasts from the server
           if (data.broadcasts && Array.isArray(data.broadcasts)) {
@@ -348,12 +362,9 @@ export class WorldServerClient {
                     actions: broadcast.data.actions,
                   });
                   break;
-                case "lookChange":
-                  // Look change: {playerId, lookIndex}
-                  this.emit("playerAction", {
-                    playerId: broadcast.data.playerId,
-                    actions: { lookIndex: broadcast.data.lookIndex },
-                  });
+                case "treasureFound":
+                  // Only to the digger: {buriedBy, coins}
+                  this.emit("treasureFound", broadcast.data);
                   break;
               }
             }
@@ -408,8 +419,9 @@ export class WorldServerClient {
             this.emit("healthUpdate", localPlayer.health);
             this.emit("bulletUpdate", localPlayer.bullets);
             // Only emit coinUpdate when coins actually increase (to trigger sparkle)
-            if (localPlayer.stats) {
-              const newCoins = localPlayer.stats.coins;
+            const stats = infoOf(localPlayer).stats;
+            if (stats) {
+              const newCoins = stats.coins;
               if (this.lastCoinCount === undefined) {
                 this.lastCoinCount = newCoins;
               } else if (newCoins > this.lastCoinCount) {
@@ -418,11 +430,6 @@ export class WorldServerClient {
               this.lastCoinCount = newCoins;
             }
           }
-          break;
-
-        case "welcome":
-          this.sessionID = data.playerId;
-          this.emit("welcome", data);
           break;
 
         case "bootstrapRequired":
@@ -482,32 +489,16 @@ export class WorldServerClient {
           }
       }
     } catch (error) {
-      console.error("Failed to parse message:", error);
+      console.error("Failed to handle message:", error);
     }
-  }
-
-  /**
-   * Handle WebSocket error
-   */
-  handleError(error) {
-    console.error("WebSocket error:", error);
-    this.emit("error", error);
-  }
-
-  /**
-   * Handle WebSocket close
-   */
-  handleClose() {
-    this.connected = false;
-    this.emit("disconnected");
   }
 
   /**
    * Disconnect from server
    */
   disconnect() {
-    if (this.ws) {
-      this.ws.close();
+    if (this.conn) {
+      this.conn.close();
     }
     this.connected = false;
     this.sessionID = null;
@@ -671,6 +662,10 @@ export class GameServerClient {
         this.emitSocketEvent("error", error);
       });
 
+      this.client.on("welcome", () => {
+        this.sessionID = this.client.sessionID;
+      });
+
       this.client.on("disconnected", () => {
         this.connected = false;
         this.emitSocketEvent("disconnect", {});
@@ -716,16 +711,7 @@ export class GameServerClient {
    * Join game (Socket.IO style)
    */
   join(player, onConnectCallback) {
-    // Send join message to server
-    this.client.joinGame({
-      x: player.x,
-      y: player.y,
-      width: player.bodyWidth,
-      height: player.bodyHeight,
-      lookIndex: player.lookIndex,
-      currentArea: player.currentArea,
-    });
-
+    // The connection joined when it opened (and joins again on reconnecting)
     // Wait for sessionID to be set from welcome message before calling callback
     if (this.sessionID && this.sessionID !== this.jwt) {
       // Already have a real sessionID from welcome message
