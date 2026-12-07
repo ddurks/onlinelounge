@@ -11,7 +11,9 @@ import {
   SmokePuff,
 } from "./Items";
 
-const INPUT_UPDATE_RATE = 1000 / 30;
+// While a key is held, input is resent this often: the server's velocity decays
+// each 10 Hz tick without fresh input. Standing still, input goes only on change.
+const INPUT_UPDATE_RATE = 1000 / 20;
 
 export const AREAS = {
   digitalplanet: 1,
@@ -1114,7 +1116,8 @@ export class DigitalPlanet extends Phaser.Scene {
 
       if (
         compositeDirection !== this.lastCompositeDirection ||
-        now - this.lastInputSent > INPUT_UPDATE_RATE
+        (compositeDirection !== "0,0" &&
+          now - this.lastInputSent > INPUT_UPDATE_RATE)
       ) {
         this.lastCompositeDirection = compositeDirection;
         this.lastInputSent = now;

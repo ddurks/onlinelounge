@@ -182,10 +182,10 @@ export class PopUp extends Phaser.GameObjects.Group {
       );
       if (gif === "dead") {
         document.getElementById("shownGif").src =
-          "assets/gifs/death-gifs/" + OL.getRandomInt(0, 79) + ".gif";
+          "assets/gifs/death-gifs/" + OL.getRandomInt(0, 79) + ".webp";
       } else if (gif === "treasure") {
         document.getElementById("shownGif").src =
-          "assets/gifs/treasure-gifs/" + OL.getRandomInt(0, 46) + ".gif";
+          "assets/gifs/treasure-gifs/" + OL.getRandomInt(0, 46) + ".webp";
       }
       document.getElementById("gif-viewer").style.display = "block";
     }
